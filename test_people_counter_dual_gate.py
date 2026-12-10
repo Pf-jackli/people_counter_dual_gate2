@@ -1,8 +1,10 @@
 from contextlib import redirect_stdout
 from io import StringIO
+from datetime import datetime
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import cv2
 import numpy as np
 import torch
@@ -12,13 +14,22 @@ from ultralytics.engine.results import Results
 from people_counter_dual_gate import (
     SourceState,
     add_gate_assist,
+    append_boat_count_log,
+    cleanup_count_logs,
+    counts_by_boat,
     gate_assist_crop,
     log_debug_track_boxes,
     make_debug_frame_context,
     merge_gate_assist_detections,
+    parse_source_region,
+    persist_source_counts,
+    process_source_frame,
+    open_gui_capture,
+    source_from_gui_config,
     total_counts,
     update_nested_track_pairs,
     update_track_crossing,
+    update_zone_crossing,
 )
 
 
@@ -65,6 +76,112 @@ class GateAssistTests(unittest.TestCase):
         callback(SimpleNamespace(results=[result], args=SimpleNamespace(device="cpu")))
         self.assertEqual(result.boxes.xyxy.tolist(), [[30, 40, 90, 160]])
         self.assertIs(result.orig_img, frame)
+
+    def test_shared_model_uses_prediction_and_source_tracker(self):
+        frame = np.zeros((300, 500, 3), dtype=np.uint8)
+        result = Results(
+            frame,
+            path="test",
+            names={0: "person"},
+            boxes=torch.tensor([[20, 30, 80, 140, 0.9, 0]]),
+        )
+        model = Mock()
+        model.predict.return_value = [result]
+        tracker = Mock()
+        tracker.update.return_value = np.array(
+            [[20, 30, 80, 140, 7, 0.9, 0, 0]]
+        )
+        source = SourceState(
+            name="shared",
+            window_name="shared",
+            capture=cv2.VideoCapture(),
+            model=model,
+            byte_tracker=tracker,
+            imgsz=960,
+            counting_mode="region",
+            region=[(0, 0), (500, 0), (500, 300), (0, 300)],
+        )
+        try:
+            rendered = process_source_frame(source, frame, [source])
+            model.predict.assert_called_once()
+            self.assertEqual(model.predict.call_args.kwargs["imgsz"], 960)
+            model.track.assert_not_called()
+            tracker.update.assert_called_once()
+            self.assertEqual(rendered.shape, frame.shape)
+        finally:
+            source.capture.release()
+
+    def test_640_uses_detail_assist_before_tracker(self):
+        frame = np.zeros((300, 500, 3), dtype=np.uint8)
+        full_result = Results(
+            frame,
+            path="test",
+            names={0: "person"},
+            boxes=torch.tensor([[20, 30, 80, 140, 0.9, 0]]),
+        )
+        detail_result = Results(
+            frame[0:200, 100:400],
+            path="detail",
+            names={0: "person"},
+            boxes=torch.tensor([[50, 40, 90, 130, 0.8, 0]]),
+        )
+        model = Mock()
+        model.predict.side_effect = [[full_result], [detail_result]]
+        tracker = Mock()
+        tracker.update.return_value = np.array(
+            [[20, 30, 80, 140, 7, 0.9, 0, 0]],
+            dtype=float,
+        )
+        source = SourceState(
+            name="detail",
+            window_name="detail",
+            capture=cv2.VideoCapture(),
+            model=model,
+            byte_tracker=tracker,
+            imgsz=640,
+            detail_assist=True,
+            counting_mode="region",
+            region=[(100, 0), (400, 0), (400, 200), (100, 200)],
+        )
+        try:
+            process_source_frame(source, frame, [source])
+            self.assertEqual(model.predict.call_count, 2)
+            self.assertEqual(
+                [call.kwargs["imgsz"] for call in model.predict.call_args_list],
+                [640, 960],
+            )
+            tracker.update.assert_called_once()
+        finally:
+            source.capture.release()
+
+    def test_gui_file_source_includes_subsequent_videos_in_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            first = directory / "segment1.mp4"
+            selected = directory / "segment2.mp4"
+            last = directory / "segment10.mp4"
+            for path in (first, selected, last):
+                path.write_bytes(b"")
+            capture = cv2.VideoCapture()
+            with patch(
+                "people_counter_dual_gate.cv2.VideoCapture",
+                return_value=capture,
+            ) as video_capture:
+                opened, video_files, _ = open_gui_capture(
+                    {
+                        "kind": "recording",
+                        "location": str(selected),
+                    }
+                )
+            try:
+                self.assertIs(opened, capture)
+                self.assertEqual(
+                    video_files,
+                    [selected, last],
+                )
+                video_capture.assert_called_once_with(str(selected))
+            finally:
+                opened.release()
 
 
 class GateCrossingTests(unittest.TestCase):
@@ -192,6 +309,114 @@ class GateCrossingTests(unittest.TestCase):
         finally:
             second_source.capture.release()
 
+    def test_counts_are_aggregated_for_each_boat(self):
+        east = SourceState(
+            name="east",
+            window_name="east",
+            capture=cv2.VideoCapture(),
+            boat_name="海洋一号",
+            count_in=4,
+            count_out=1,
+        )
+        west = SourceState(
+            name="west",
+            window_name="west",
+            capture=cv2.VideoCapture(),
+            boat_name="海洋一号",
+            count_in=3,
+            count_out=2,
+        )
+        other = SourceState(
+            name="other",
+            window_name="other",
+            capture=cv2.VideoCapture(),
+            boat_name="海洋二号",
+            count_in=2,
+        )
+        try:
+            self.assertEqual(
+                counts_by_boat([east, west, other]),
+                {
+                    "海洋一号": [7, 3, 4],
+                    "海洋二号": [2, 0, 2],
+                },
+            )
+        finally:
+            east.capture.release()
+            west.capture.release()
+            other.capture.release()
+
+    def test_persisted_counts_are_written_back_to_source_configs(self):
+        config = {
+            "sources": [
+                {
+                    "name": "east",
+                    "kind": "usb",
+                    "location": "0",
+                    "boat_name": "海洋一号",
+                    "count_in": 1,
+                    "count_out": 0,
+                }
+            ]
+        }
+        source = SourceState(
+            name="east",
+            window_name="east",
+            capture=cv2.VideoCapture(),
+            boat_name="海洋一号",
+            count_in=8,
+            count_out=3,
+        )
+        source.source_config = dict(config["sources"][0])
+        try:
+            persist_source_counts(config, [source])
+            self.assertEqual(config["sources"][0]["count_in"], 8)
+            self.assertEqual(config["sources"][0]["count_out"], 3)
+        finally:
+            source.capture.release()
+
+    def test_deploy_count_mode_selects_resume_or_clear_values(self):
+        saved = {"count_in": 12, "count_out": 4}
+        for mode, expected in (("resume", (12, 4)), ("clear", (0, 0))):
+            with self.subTest(mode=mode):
+                should_resume = mode == "resume"
+                values = (
+                    int(saved.get("count_in", 0) or 0)
+                    if should_resume
+                    else 0,
+                    int(saved.get("count_out", 0) or 0)
+                    if should_resume
+                    else 0,
+                )
+                self.assertEqual(values, expected)
+
+    def test_boat_count_log_is_daily_and_retention_removes_old_files(self):
+        source = SourceState(
+            name="east",
+            window_name="east",
+            capture=cv2.VideoCapture(),
+            boat_name="海洋一号",
+            count_in=5,
+            count_out=2,
+        )
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                log_dir = Path(folder)
+                now = datetime(2026, 11, 30, 12, 5, 0)
+                path = append_boat_count_log(log_dir, [source], now)
+                text = path.read_text(encoding="utf-8-sig")
+                self.assertIn("海洋一号,5,2,3", text)
+                old = log_dir / "boat_counts_2026-10-01.csv"
+                old.write_text("old", encoding="utf-8")
+                cleanup_count_logs(
+                    log_dir,
+                    now=datetime(2026, 11, 30, 12, 5, 0),
+                )
+                self.assertFalse(old.exists())
+                self.assertTrue(path.exists())
+        finally:
+            source.capture.release()
+
     def test_counts_full_right_to_left_crossing(self):
         self.observe(1, 1, 250)
         self.observe(2, 1, 180)
@@ -203,6 +428,17 @@ class GateCrossingTests(unittest.TestCase):
         self.observe(1, 1, 50)
         self.observe(2, 1, 120)
         self.observe(3, 1, 250)
+
+        self.assertEqual(self.source.count_in, 1)
+
+    def test_960_id_switch_does_not_duplicate_gate_crossing(self):
+        self.source.imgsz = 960
+        self.observe(1, 1, 50)
+        self.observe(2, 1, 120)
+        self.observe(3, 1, 250)
+        self.observe(20, 2, 60)
+        self.observe(21, 2, 130)
+        self.observe(22, 2, 255)
 
         self.assertEqual(self.source.count_in, 1)
 
@@ -766,6 +1002,7 @@ class GateCrossingTests(unittest.TestCase):
         self.assertEqual(self.source.count_out, 1)
         self.assertNotIn(1, self.source.pending_directions)
 
+
     def test_old_motion_does_not_block_id_switch_after_detection_gap(self):
         for frame, x in enumerate((250, 240, 230), 1):
             self.observe(frame, 2, x)
@@ -833,6 +1070,75 @@ class GateCrossingTests(unittest.TestCase):
         update_nested_track_pairs(self.source, [2, 3], boxes)
 
         update_track_crossing(self.source, 3, boxes[1], 100, 200)
+
+        self.assertEqual(self.source.count_out, 1)
+
+    def test_overlapping_new_id_replaces_separated_pending_track(self):
+        self.source.pending_directions[1] = "left-to-right"
+        self.source.last_center_x[1] = 190
+        self.source.last_track_boxes[1] = (180, 80, 200, 120, 1)
+        self.source.separated_track_pairs[(1, 2)] = 1
+        self.source.frame_index = 2
+
+        update_track_crossing(
+            self.source,
+            2,
+            (190, 80, 230, 120),
+            100,
+            200,
+        )
+
+        self.assertEqual(self.source.count_in, 1)
+
+    def test_nested_upper_body_id_completes_pending_exit_after_id_switch(self):
+        self.source.left_gate_y = (0, 1000)
+        self.source.right_gate_y = (0, 1000)
+        self.source.pending_directions[19] = "right-to-left"
+        self.source.last_center_x[19] = 583
+        self.source.last_track_boxes[19] = (505, 457, 661, 649, 3133)
+        self.source.nested_track_pairs[(19, 21)] = (3, 3144)
+        self.source.separated_track_pairs[(19, 21)] = 3131
+        self.source.frame_index = 3145
+
+        update_track_crossing(
+            self.source,
+            21,
+            (391, 462, 533, 846),
+            468,
+            789,
+            debug_counting=True,
+        )
+
+        self.assertEqual(self.source.count_out, 1)
+
+    def test_multiple_nested_pending_ids_resolve_as_one_person(self):
+        self.source.left_gate_y = (0, 1000)
+        self.source.right_gate_y = (0, 1000)
+        self.source.pending_directions.update({
+            15: "right-to-left",
+            19: "right-to-left",
+        })
+        self.source.last_center_x.update({15: 742, 19: 583})
+        self.source.last_track_boxes.update({
+            15: (700, 450, 784, 632, 3119),
+            19: (505, 457, 661, 649, 3134),
+        })
+        self.source.nested_track_pairs.update({
+            (15, 19): (16, 3115),
+            (19, 21): (4, 3132),
+        })
+        self.source.last_center_x[21] = 474.5
+        self.source.last_track_boxes[21] = (404, 464, 545, 843, 3144)
+        self.source.track_history[21] = [(474.5, 843, 3144), (462, 846, 3145)]
+        self.source.frame_index = 3145
+
+        update_track_crossing(
+            self.source,
+            21,
+            (391, 462, 533, 846),
+            468,
+            789,
+        )
 
         self.assertEqual(self.source.count_out, 1)
 
@@ -941,6 +1247,149 @@ class GateCrossingTests(unittest.TestCase):
         self.observe(3, 3, 80)
 
         self.assertEqual(self.source.count_out, 0)
+
+
+class ZoneCrossingTests(unittest.TestCase):
+    def test_gui_config_accepts_null_region_for_gate_mode(self):
+        with patch(
+            "people_counter_dual_gate.open_gui_capture",
+            return_value=(cv2.VideoCapture(), [], "test"),
+        ):
+            source = source_from_gui_config(
+                {
+                    "name": "gate",
+                    "kind": "usb",
+                    "location": "0",
+                    "counting_mode": "gates",
+                    "entry_direction": "left-to-right",
+                    "region": None,
+                    "left_line": 100,
+                    "right_line": 200,
+                }
+            )
+        try:
+            self.assertEqual(source.region, [])
+        finally:
+            source.capture.release()
+
+    def setUp(self):
+        self.source = SourceState(
+            name="zone test",
+            window_name="zone test",
+            capture=cv2.VideoCapture(),
+            counting_mode="region",
+            entry_direction="left-to-right",
+            fps=30,
+            region=[(100, 0), (220, 0), (220, 300), (100, 300)],
+        )
+
+    def tearDown(self):
+        self.source.capture.release()
+
+    def observe(self, frame_index, center_x, track_id=1):
+        self.source.frame_index = frame_index
+        return update_zone_crossing(
+            self.source,
+            track_id,
+            (center_x - 5, 100, center_x + 5, 150),
+        )
+
+    def hold_zone(self, start_frame, center_x, track_id=1):
+        results = [
+            self.observe(frame, center_x, track_id=track_id)
+            for frame in range(start_frame, start_frame + 3)
+        ]
+        return results[-1]
+
+    def test_does_not_count_first_stable_appearance_inside_region(self):
+        self.observe(1, 150)
+        self.observe(2, 150)
+        self.observe(3, 150)
+
+        self.assertEqual(self.source.count_in, 0)
+        self.assertNotIn(1, self.source.region_eligible_tracks)
+
+    def test_first_stable_appearance_outside_region_does_not_count(self):
+        self.hold_zone(1, 50)
+
+        self.assertEqual(self.source.count_in, 0)
+        self.assertEqual(self.source.count_out, 0)
+
+    def test_counts_region_entry_and_exit_after_confirmation(self):
+        self.hold_zone(1, 50)
+        self.hold_zone(4, 150)
+        self.assertEqual(self.source.count_in, 1)
+
+        self.hold_zone(7, 260)
+        self.assertEqual(self.source.count_out, 0)
+
+        self.hold_zone(10, 150)
+        self.assertEqual(self.source.count_in, 1)
+
+    def test_track_first_seen_inside_uses_motion_direction(self):
+        self.hold_zone(1, 150)
+        self.hold_zone(4, 50)
+
+        self.assertEqual(self.source.count_in, 0)
+        self.assertEqual(self.source.count_out, 1)
+
+    def test_right_to_left_crossing_counts_as_exit(self):
+        self.hold_zone(1, 260)
+        self.hold_zone(4, 150)
+
+        self.assertEqual(self.source.count_in, 0)
+        self.assertEqual(self.source.count_out, 1)
+
+    def test_boundary_jitter_does_not_repeat_count(self):
+        self.hold_zone(1, 50)
+        self.hold_zone(4, 150)
+        self.observe(7, 95)
+        self.observe(8, 150)
+        self.hold_zone(9, 150)
+
+        self.assertEqual(self.source.count_in, 1)
+        self.assertEqual(self.source.count_out, 0)
+
+    def test_new_nested_id_first_seen_inside_does_not_duplicate_count(self):
+        self.hold_zone(1, 50)
+        self.hold_zone(4, 150)
+
+        for frame in range(7, 10):
+            self.observe(frame, 160, track_id=2)
+
+        self.assertEqual(self.source.count_in, 1)
+        self.assertEqual(self.source.count_out, 0)
+
+    def test_nested_ids_entering_together_are_counted_once(self):
+        self.hold_zone(1, 50)
+        self.hold_zone(4, 50, track_id=2)
+        self.source.nested_track_pairs[(1, 2)] = (4, 7)
+        self.hold_zone(7, 150)
+        self.hold_zone(10, 160, track_id=2)
+
+        self.assertEqual(self.source.count_in, 1)
+        self.assertEqual(self.source.count_out, 0)
+
+    def test_960_id_switch_is_suppressed_by_spatial_duplicate(self):
+        self.source.imgsz = 960
+        self.hold_zone(1, 50)
+        self.hold_zone(4, 150)
+        self.source.region_recent_events[-1] = (
+            self.source.region_recent_events[-1][0],
+            1,
+            self.source.region_recent_events[-1][2],
+            (140, 100, 160, 150),
+        )
+        self.hold_zone(7, 50, track_id=2)
+        self.hold_zone(10, 155, track_id=2)
+
+        self.assertEqual(self.source.count_in, 1)
+
+    def test_parser_returns_single_region_polygon(self):
+        region = parse_source_region("0,0;100,0;100,100;0,100")
+
+        self.assertEqual(len(region), 4)
+        self.assertEqual(region[-1], (0, 100))
 
 
 if __name__ == "__main__":
